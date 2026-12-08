@@ -77,6 +77,7 @@ func New(
 		&discoverablePermissionProcessor{
 			clusterRoleLister:       cache.clusterRoleLister,
 			clusterPermissionLister: cache.clusterPermissionLister,
+			roleBindingLister:       cache.roleBindingLister,
 		},
 	}
 
