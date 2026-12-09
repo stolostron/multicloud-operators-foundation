@@ -6,11 +6,38 @@
 ClusterPermission → RoleBinding chain. Direct RoleBindings to
 discoverable ClusterRoles — hub functional permissions such as policy
 authoring, GitOps, and app subscriptions — were invisible to the cache
-and therefore invisible to Search, the Policy UI, and the AuthZen endpoints.
+and therefore invisible to Search, the ACM UI endpoints.
 
 This change adds a `RoleBindingLister` to `discoverablePermissionProcessor`
 so that any direct RoleBinding to a discoverable ClusterRole is automatically
 surfaced in `UserPermissions` without requiring an MCRA.
+
+## Motivation for this change
+
+Today ACM hands platform administrators a set of low-level RBAC primitives and
+expects them to assemble custom ClusterRoles for their users. The goal is to move
+toward ACM shipping opinionated, meaningful ClusterRoles out of the box — roles
+that capture *what a person in a job function actually needs to do*, not just raw
+API permissions. Examples: `acm-policy-author` for governance teams, `rhacm-gitops-author`
+for GitOps practitioners, `acm-app-subscription-author` for application teams.
+
+These roles are marked discoverable
+(`clusterview.open-cluster-management.io/discoverable: "true"`) so they can be
+surfaced via the `clusterview` API endpoint. An administrator binds a user to one
+of these roles with a single RoleBinding — and that should be enough for the
+UserPermission API to reflect it. No MCRA, no ClusterPermission, no ManifestWork.
+
+Without this change, that model breaks: hub functional roles granted via direct
+RoleBinding are invisible to the UserPermission cache, which only processed the
+MCRA → ClusterPermission path. The discoverable ClusterRole existed, the binding
+existed, but UserPermissions saw nothing — making it impossible for Search, the
+ACM UI, and the AuthZen PDP to give correct answers about what hub operations a
+user is entitled to perform.
+
+This change closes that gap. It is one step toward a unified RBAC system where
+UserPermissions is the single source of truth for a user's full access picture —
+hub functional permissions and managed cluster permissions together, surfaced
+through one API, queryable by any consumer.
 
 ## How it works
 
