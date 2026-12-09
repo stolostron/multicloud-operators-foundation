@@ -1,0 +1,368 @@
+# Hub RoleBinding → UserPermissions: Setup and Test Guide
+
+This guide covers setup and testing for the feature that surfaces direct
+RoleBindings to discoverable ClusterRoles in `UserPermissions` — without
+requiring a MulticlusterRoleAssignment (MCRA).
+
+---
+
+## Background
+
+`UserPermissions` is populated by two processors in `discoverablePermissionProcessor`:
+
+| Processor | What it watches | Use case |
+|-----------|----------------|----------|
+| `ClusterPermissionLister` | MCRA → ClusterPermission → RoleBinding chain | Managed cluster resource access |
+| `RoleBindingLister` *(new)* | Direct RoleBindings to discoverable ClusterRoles on the hub | Hub functional permissions (policy, GitOps, app subscriptions) |
+
+Hub functional permissions — policy authoring, GitOps, app subscriptions — are
+**never** routed through MCRA. They are granted via direct RoleBindings on the hub.
+Before this change, those bindings were invisible to UserPermissions.
+
+**Deduplication:** ClusterPermission-sourced RoleBindings always carry an
+`ownerReference` with `Kind: AppliedManifestWork`. Direct RoleBindings never do.
+The new processor skips `AppliedManifestWork`-owned bindings — no overlap with the
+existing path.
+
+---
+
+## Prerequisites
+
+| Requirement | Notes |
+|---|---|
+| ACM/MCE installed on hub | `ocm-proxyserver` and the `UserPermissions` API live here |
+| ClusterPermission CRD (`clusterpermissions.rbac.open-cluster-management.io`) | Installed as part of base ACM/MCE — the `discoverablePermissionProcessor` uses a `ClusterPermissionLister` and requires the CRD to exist |
+| fine-grained RBAC feature gate (MCH) | **Not required** for this feature. That gate enables the MCRA controller which creates ClusterPermission objects from MCRAs. This feature uses direct RoleBindings and never touches MCRA. The ClusterPermission CRD is installed independently of this gate. |
+| OpenShift HTPasswd IdP (or any IdP) | Needed to create test users. Steps below use HTPasswd. |
+
+> **Note:** If you also want MCRA-based assignments to appear in UserPermissions
+> alongside direct RoleBinding assignments, then fine-grained RBAC must be enabled
+> at the MultiClusterHub level.
+
+```bash
+# Check fine-grained RBAC status
+kubectl get multiclusterhub multiclusterhub -n open-cluster-management \
+  -o jsonpath='{.spec.overrides.components[?(@.name=="fine-grained-rbac")]}'
+```
+
+---
+
+## Step 0 — Build, push, and deploy the custom image
+
+The feature is not in the released image yet. You must build, push, and deploy
+your custom image before any of the steps below will work.
+
+### 0a — Build
+
+```bash
+# Builds quay.io/<your-username>/multicloud-manager:dev (amd64)
+IMAGE_REGISTRY=quay.io/<your-username> IMAGE_TAG=dev make images-amd64
+```
+
+See `Makefile` for full build options (`make images` for multi-arch).
+
+### 0b — Push
+
+```bash
+podman push quay.io/<your-username>/multicloud-manager:dev
+
+# Verify the push landed before deploying (avoids CDN propagation race)
+podman pull quay.io/<your-username>/multicloud-manager:dev
+```
+
+Ensure the repository is **public** on quay.io, or add an image pull secret to
+the cluster (`multicluster-engine` namespace).
+
+### 0c — Deploy to cluster
+
+```bash
+# Verify what is currently running
+oc get deployment ocm-proxyserver -n multicluster-engine \
+  -o jsonpath='{.spec.template.spec.containers[0].image}'
+# If this shows registry.redhat.io/... the operator has reverted — proceed below.
+
+# Pause MCE operator (prevents it reverting your image)
+kubectl annotate multiclusterengine multiclusterengine \
+  installer.multicluster.openshift.io/pause=true --overwrite
+
+# Set your image
+kubectl set image deployment/ocm-proxyserver \
+  -n multicluster-engine \
+  ocm-proxyserver=quay.io/<your-username>/multicloud-manager:dev
+
+# Ensure always re-pulled on restart (important for :dev mutable tag)
+kubectl patch deployment ocm-proxyserver -n multicluster-engine \
+  --type=json \
+  -p='[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"Always"}]'
+
+# Restart and wait
+kubectl rollout restart deployment/ocm-proxyserver -n multicluster-engine
+kubectl rollout status deployment/ocm-proxyserver -n multicluster-engine --timeout=120s
+
+# Confirm
+oc get deployment ocm-proxyserver -n multicluster-engine \
+  -o jsonpath='{.spec.template.spec.containers[0].image}'
+# expected: quay.io/<your-username>/multicloud-manager:dev
+```
+
+> **After an ACM/MCE upgrade:** the operator is automatically un-paused and the
+> image is reset. Re-run steps 0b and 0c in full — a `rollout restart` alone is
+> not sufficient because the deployment spec itself has been reset.
+
+---
+
+## Step 1 — Create a test user (htpasswd IdP)
+
+```bash
+# If /tmp/htpasswd exists (other users already set up), append:
+htpasswd -B -b /tmp/htpasswd testuser testuser
+
+# If starting fresh:
+htpasswd -c -B -b /tmp/htpasswd testuser testuser
+
+# Apply to cluster
+oc get secret htpass-secret -n openshift-config \
+  -o jsonpath='{.data.htpasswd}' | base64 -d > /tmp/htpasswd
+htpasswd -B -b /tmp/htpasswd testuser testuser
+oc create secret generic htpass-secret \
+  --from-file=htpasswd=/tmp/htpasswd \
+  -n openshift-config \
+  --dry-run=client -o yaml | oc apply -f -
+```
+
+OAuth pods roll in ~1-2 minutes. The user has no permissions yet.
+
+---
+
+## Step 2 — Create a discoverable ClusterRole
+
+The `clusterview.open-cluster-management.io/discoverable: "true"` label is what
+makes the role visible to the cache processor and surfaced in UserPermissions.
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: acm-policy-author-test
+  labels:
+    clusterview.open-cluster-management.io/discoverable: "true"
+rules:
+- apiGroups: ["policy.open-cluster-management.io"]
+  resources: ["policies", "policysets", "placementbindings"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+- apiGroups: ["cluster.open-cluster-management.io"]
+  resources: ["placements"]
+  verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+EOF
+```
+
+---
+
+## Step 3 — Bind the user
+
+### 3a — Grant userpermissions read (required to query UserPermissions)
+
+Users need `get/list` on `userpermissions.clusterview.open-cluster-management.io`
+to query their own permissions. This is a ClusterRoleBinding (the resource is
+cluster-scoped).
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: userpermissions-reader
+rules:
+- apiGroups: ["clusterview.open-cluster-management.io"]
+  resources: ["userpermissions"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: testuser-userpermissions-reader
+subjects:
+- kind: User
+  name: testuser
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: userpermissions-reader
+  apiGroup: rbac.authorization.k8s.io
+EOF
+```
+
+### 3b — Bind to the discoverable ClusterRole (no MCRA)
+
+A namespace-scoped RoleBinding is sufficient. No ClusterRoleBinding, no MCRA, no
+ClusterPermission.
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: testuser-policy-author
+  namespace: default
+subjects:
+- kind: User
+  name: testuser
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: acm-policy-author-test
+  apiGroup: rbac.authorization.k8s.io
+EOF
+```
+
+---
+
+## Step 4 — Verify UserPermissions
+
+Wait one cache sync cycle (~30s), then:
+
+```bash
+oc get userpermissions --as=testuser
+# NAME               BINDINGS
+# acm-policy-author-test  local-cluster(default)
+
+oc get userpermissions --as=testuser -o yaml
+# confirms: cluster=local-cluster, scope=namespace, namespaces=[default]
+# and clusterRoleDefinition.rules matches the ClusterRole exactly
+```
+
+---
+
+## Step 5 — Create a policy as testuser (CLI end-to-end)
+
+This confirms the full flow: testuser creates hub resources → hub controller propagates
+to managed clusters → compliance reported back — all without testuser touching a managed
+cluster directly.
+
+### Admin prerequisite (once per authoring namespace)
+
+A `ManagedClusterSetBinding` must exist in the authoring namespace before any
+Placement can find clusters. This is an **admin responsibility** — testuser cannot
+create it (no `create managedclustersetbindings` permission) and should not need to.
+
+```bash
+# Check — if this returns a binding, skip the apply below
+oc get managedclustersetbinding -n default
+
+# If missing, admin creates it once:
+kubectl apply -f - <<EOF
+apiVersion: cluster.open-cluster-management.io/v1beta2
+kind: ManagedClusterSetBinding
+metadata:
+  name: global
+  namespace: default
+spec:
+  clusterSet: global
+EOF
+```
+
+> **Scope note:** `global` selects all managed clusters. Use a narrower
+> ManagedClusterSet to restrict which clusters testuser's policies can reach.
+
+### Create the policy as testuser
+
+```bash
+kubectl apply --as=testuser -f - <<EOF
+apiVersion: policy.open-cluster-management.io/v1
+kind: Policy
+metadata:
+  name: test-testuser
+  namespace: default
+spec:
+  remediationAction: inform
+  disabled: false
+  policy-templates:
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata:
+        name: test-testuser-ns-bar
+      spec:
+        remediationAction: inform
+        severity: low
+        object-templates:
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: v1
+            kind: Namespace
+            metadata:
+              name: bar
+---
+apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata:
+  name: test-testuser-placement
+  namespace: default
+spec:
+  clusterSets:
+  - global
+---
+apiVersion: policy.open-cluster-management.io/v1
+kind: PlacementBinding
+metadata:
+  name: test-testuser-binding
+  namespace: default
+placementRef:
+  name: test-testuser-placement
+  apiGroup: cluster.open-cluster-management.io
+  kind: Placement
+subjects:
+- name: test-testuser
+  apiGroup: policy.open-cluster-management.io
+  kind: Policy
+EOF
+```
+
+### Verify propagation and compliance
+
+```bash
+# Wait ~15s for the hub controller to propagate, then:
+oc get policy test-testuser -n default -o jsonpath='{.status}' | python3 -m json.tool
+# Expected: NonCompliant on all clusters (namespace "bar" does not exist)
+# status.status lists each cluster by name — testuser needed no access to any of them
+```
+
+> **Key observation:** testuser has zero permissions on managed clusters. Policy
+> propagation runs entirely through the hub controller using its own service account.
+> The authoring user only needs hub RBAC.
+
+---
+
+## End of session — resume MCE operator
+
+```bash
+kubectl annotate multiclusterengine multiclusterengine \
+  installer.multicluster.openshift.io/pause- --overwrite
+```
+
+---
+
+## After an ACM/MCE upgrade
+
+An upgrade un-pauses the MCE operator and resets `ocm-proxyserver` back to the
+release image. A `rollout restart` alone is not sufficient — the deployment spec
+has already been reset. Run the full restore sequence:
+
+```bash
+# 1. Re-pause
+kubectl annotate multiclusterengine multiclusterengine \
+  installer.multicluster.openshift.io/pause=true --overwrite
+
+# 2. Reset image AND imagePullPolicy (upgrade reverts both)
+kubectl set image deployment/ocm-proxyserver \
+  -n multicluster-engine \
+  ocm-proxyserver=quay.io/<your-username>/multicloud-manager:dev
+kubectl patch deployment ocm-proxyserver -n multicluster-engine \
+  --type=json \
+  -p='[{"op":"replace","path":"/spec/template/spec/containers/0/imagePullPolicy","value":"Always"}]'
+
+# 3. Restart
+kubectl rollout restart deployment/ocm-proxyserver -n multicluster-engine
+kubectl rollout status deployment/ocm-proxyserver -n multicluster-engine --timeout=120s
+```
