@@ -334,6 +334,73 @@ oc get policy test-testuser -n default -o jsonpath='{.status}' | python3 -m json
 
 ---
 
+## Step 6 — Compliance visibility: what testuser can and cannot see
+
+### What testuser CAN see — root policy aggregated status
+
+```bash
+oc get policy test-testuser -n default --as=testuser \
+  -o jsonpath='{.status}' | python3 -m json.tool
+```
+
+```json
+{
+    "compliant": "NonCompliant",
+    "status": [
+        { "clustername": "local-cluster",           "compliant": "NonCompliant" },
+        { "clustername": "smcavey-joydeep-managed", "compliant": "NonCompliant" }
+    ]
+}
+```
+
+Compliance state per cluster — no spoke access required. Sufficient for
+monitoring whether clusters are compliant.
+
+### What testuser CANNOT see — violation detail in replicated policies
+
+The replicated policy copies in cluster hub namespaces (`local-cluster`,
+`smcavey-joydeep-managed`) carry the full violation message in
+`status.details[].history[].message`. testuser cannot read them:
+
+```bash
+oc get policy default.test-testuser -n local-cluster --as=testuser
+# Error: policies is forbidden: User "testuser" cannot get resource
+# "policies" in namespace "local-cluster"
+```
+
+An admin can see the detail testuser is missing:
+
+```bash
+oc get policy default.test-testuser -n local-cluster \
+  -o jsonpath='{.status.details}' | python3 -m json.tool
+```
+
+```json
+[{
+    "compliant": "NonCompliant",
+    "history": [{
+        "message": "NonCompliant; violation - namespaces [bar] not found",
+        "lastTimestamp": "..."
+    }],
+    "templateMeta": { "name": "test-testuser-ns-bar" }
+}]
+```
+
+### Summary
+
+| What | testuser sees | Why |
+|---|---|---|
+| Per-cluster compliance state | ✓ `NonCompliant` / `Compliant` | Root policy `.status` in `default` — covered by RoleBinding |
+| Which clusters are targeted | ✓ cluster names in `.status.status[]` | Same root policy |
+| Violation detail ("why NonCompliant") | ✗ forbidden | Lives in replicated policy in cluster hub namespace — testuser has no access there |
+| ConfigurationPolicy on spoke cluster | ✗ no spoke access | Testuser has no credentials on managed clusters |
+
+**To give testuser violation detail:** an MCRA assignment scoped to the cluster
+hub namespace would grant access to the replicated policy. This is a separate,
+explicit grant — it is not implied by hub policy authoring access.
+
+---
+
 ## End of session — resume MCE operator
 
 ```bash
