@@ -114,16 +114,25 @@ oc get deployment ocm-proxyserver -n multicluster-engine \
 ## Step 1 — Create a test user (htpasswd IdP)
 
 ```bash
-# If /tmp/htpasswd exists (other users already set up), append:
-htpasswd -B -b /tmp/htpasswd testuser testuser
+export TEST_USER_PASSWORD=<your-password>
 
-# If starting fresh:
-htpasswd -c -B -b /tmp/htpasswd testuser testuser
-
-# Apply to cluster
+# Extract existing htpasswd from the secret (creates /tmp/htpasswd)
 oc get secret htpass-secret -n openshift-config \
   -o jsonpath='{.data.htpasswd}' | base64 -d > /tmp/htpasswd
-htpasswd -B -b /tmp/htpasswd testuser testuser
+if [ $? -ne 0 ] || [ ! -s /tmp/htpasswd ]; then
+  echo "ERROR: failed to export htpasswd from secret — aborting" >&2; exit 1
+fi
+
+# If starting fresh (no existing secret), create the file instead:
+#   htpasswd -c -B -b /tmp/htpasswd testuser "${TEST_USER_PASSWORD}"
+
+# Append the new user
+htpasswd -B -b /tmp/htpasswd testuser "${TEST_USER_PASSWORD}"
+if [ $? -ne 0 ]; then
+  echo "ERROR: htpasswd failed — aborting" >&2; exit 1
+fi
+
+# Update the secret in-place
 oc create secret generic htpass-secret \
   --from-file=htpasswd=/tmp/htpasswd \
   -n openshift-config \
