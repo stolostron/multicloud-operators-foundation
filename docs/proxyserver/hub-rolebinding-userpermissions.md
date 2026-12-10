@@ -97,6 +97,36 @@ roleRef:
 EOF
 ```
 
+Alice also needs `get/list` on the cluster-scoped `userpermissions` resource to
+query her own permissions (the resource is served by `ocm-proxyserver`, not the
+standard kube-apiserver RBAC):
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: userpermissions-reader
+rules:
+- apiGroups: ["clusterview.open-cluster-management.io"]
+  resources: ["userpermissions"]
+  verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: alice-userpermissions-reader
+subjects:
+- kind: User
+  name: alice
+  apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: ClusterRole
+  name: userpermissions-reader
+  apiGroup: rbac.authorization.k8s.io
+EOF
+```
+
 After the next cache sync cycle, `alice` will appear in UserPermissions:
 
 ```bash
