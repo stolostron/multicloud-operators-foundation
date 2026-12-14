@@ -9,9 +9,9 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	rbacv1listers "k8s.io/client-go/listers/rbac/v1"
 	"k8s.io/klog/v2"
+	clusterv1listers "open-cluster-management.io/api/client/cluster/listers/cluster/v1"
 	clusterpermissionv1alpha1 "open-cluster-management.io/cluster-permission/api/v1alpha1"
 	cplisters "open-cluster-management.io/cluster-permission/client/listers/api/v1alpha1"
-	clusterv1listers "open-cluster-management.io/api/client/cluster/listers/cluster/v1"
 
 	clusterviewv1alpha1 "github.com/stolostron/cluster-lifecycle-api/clusterview/v1alpha1"
 	"github.com/stolostron/cluster-lifecycle-api/helpers/localcluster"
@@ -360,20 +360,12 @@ func (p *discoverablePermissionProcessor) addDirectRoleBindingVersions(versions 
 	return nil
 }
 
-// addHubClusterVersion adds the self-managed ManagedCluster's resourceVersion to the hash.
-// This ensures that any change to the hub cluster's identity (label added/removed, cluster
-// renamed) triggers a cache rebuild so ClusterBinding.Cluster reflects the new name.
+// addHubClusterVersion adds the resolved hub cluster name to the hash.
+// Only the name feeds into ClusterBinding.Cluster, so we hash only that value —
+// not the ManagedCluster resourceVersion, which bumps on status, annotations, and
+// capacity updates that have no effect on the computed bindings.
 func (p *discoverablePermissionProcessor) addHubClusterVersion(versions *[]string) error {
-	clusters, err := p.managedClusterLister.List(labels.Everything())
-	if err != nil {
-		return fmt.Errorf("failed to list ManagedClusters for hub version: %w", err)
-	}
-	for _, c := range clusters {
-		if localcluster.IsClusterSelfManaged(c) {
-			*versions = append(*versions, fmt.Sprintf("hub:%s:%s", c.Name, c.ResourceVersion))
-			return nil
-		}
-	}
+	*versions = append(*versions, fmt.Sprintf("hub:%s", p.resolveHubClusterName()))
 	return nil
 }
 
