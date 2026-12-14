@@ -303,6 +303,12 @@ func (p *discoverablePermissionProcessor) getResourceVersionHash() (string, erro
 		return "", err
 	}
 
+	// 4. Self-managed ManagedCluster (hub identity) — a label change that renames the hub
+	// or removes self-management must trigger a rebuild so ClusterBinding.Cluster is updated.
+	if err := p.addHubClusterVersion(&versions); err != nil {
+		return "", err
+	}
+
 	// Sort for deterministic hashing
 	sort.Strings(versions)
 
@@ -350,6 +356,23 @@ func (p *discoverablePermissionProcessor) addDirectRoleBindingVersions(versions 
 			continue
 		}
 		*versions = append(*versions, fmt.Sprintf(RoleBindingFormat, rb.Namespace, rb.Name, rb.ResourceVersion))
+	}
+	return nil
+}
+
+// addHubClusterVersion adds the self-managed ManagedCluster's resourceVersion to the hash.
+// This ensures that any change to the hub cluster's identity (label added/removed, cluster
+// renamed) triggers a cache rebuild so ClusterBinding.Cluster reflects the new name.
+func (p *discoverablePermissionProcessor) addHubClusterVersion(versions *[]string) error {
+	clusters, err := p.managedClusterLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list ManagedClusters for hub version: %w", err)
+	}
+	for _, c := range clusters {
+		if localcluster.IsClusterSelfManaged(c) {
+			*versions = append(*versions, fmt.Sprintf("hub:%s:%s", c.Name, c.ResourceVersion))
+			return nil
+		}
 	}
 	return nil
 }
