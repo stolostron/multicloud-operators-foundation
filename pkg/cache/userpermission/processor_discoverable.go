@@ -303,7 +303,9 @@ func (p *discoverablePermissionProcessor) addDiscoverableClusterRoleVersions(ver
 }
 
 // addDirectRoleBindingVersions adds versions for direct RoleBindings to discoverable ClusterRoles.
-// Only includes RoleBindings not owned by AppliedManifestWork.
+// Only includes RoleBindings not owned by AppliedManifestWork and whose ClusterRole carries
+// the discoverable label — mirrors the filter in processDirectRoleBindings so that unrelated
+// RoleBindings (admin, edit, view, operator roles, etc.) do not trigger unnecessary cache rebuilds.
 func (p *discoverablePermissionProcessor) addDirectRoleBindingVersions(versions *[]string) error {
 	allRoleBindings, err := p.roleBindingLister.List(labels.Everything())
 	if err != nil {
@@ -314,6 +316,10 @@ func (p *discoverablePermissionProcessor) addDirectRoleBindingVersions(versions 
 			continue
 		}
 		if rb.RoleRef.Kind != "ClusterRole" {
+			continue
+		}
+		cr, err := p.clusterRoleLister.Get(rb.RoleRef.Name)
+		if err != nil || cr.Labels[clusterviewv1alpha1.DiscoverableClusterRoleLabel] != "true" {
 			continue
 		}
 		*versions = append(*versions, fmt.Sprintf(RoleBindingFormat, rb.Namespace, rb.Name, rb.ResourceVersion))
