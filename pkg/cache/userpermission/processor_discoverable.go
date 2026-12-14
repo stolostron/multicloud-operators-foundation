@@ -11,8 +11,10 @@ import (
 	"k8s.io/klog/v2"
 	clusterpermissionv1alpha1 "open-cluster-management.io/cluster-permission/api/v1alpha1"
 	cplisters "open-cluster-management.io/cluster-permission/client/listers/api/v1alpha1"
+	clusterv1listers "open-cluster-management.io/api/client/cluster/listers/cluster/v1"
 
 	clusterviewv1alpha1 "github.com/stolostron/cluster-lifecycle-api/clusterview/v1alpha1"
+	"github.com/stolostron/cluster-lifecycle-api/helpers/localcluster"
 )
 
 // discoverablePermissionProcessor processes discoverable ClusterRoles and ClusterPermissions,
@@ -21,6 +23,7 @@ type discoverablePermissionProcessor struct {
 	clusterRoleLister       rbacv1listers.ClusterRoleLister
 	clusterPermissionLister cplisters.ClusterPermissionLister
 	roleBindingLister       rbacv1listers.RoleBindingLister
+	managedClusterLister    clusterv1listers.ManagedClusterLister
 }
 
 // sync implements permissionProcessor for discoverablePermissionProcessor
@@ -205,6 +208,9 @@ func (p *discoverablePermissionProcessor) processDirectRoleBindings(store *permi
 
 	klog.V(4).Infof("Checking %d RoleBindings for direct discoverable bindings", len(allRoleBindings))
 
+	// Resolve the hub cluster name once per sync — avoids repeated lister scans.
+	hubName := p.resolveHubClusterName()
+
 	for _, rb := range allRoleBindings {
 		// Skip RoleBindings owned by AppliedManifestWork — those come via the
 		// ClusterPermission path and are already handled by processAllClusterPermissions.
@@ -226,9 +232,8 @@ func (p *discoverablePermissionProcessor) processDirectRoleBindings(store *permi
 			continue
 		}
 
-		// Hub RoleBindings are surfaced as local-cluster entries — the hub IS local-cluster.
 		binding := clusterviewv1alpha1.ClusterBinding{
-			Cluster:    hubClusterName,
+			Cluster:    hubName,
 			Scope:      clusterviewv1alpha1.BindingScopeNamespace,
 			Namespaces: []string{rb.Namespace},
 		}
@@ -240,6 +245,28 @@ func (p *discoverablePermissionProcessor) processDirectRoleBindings(store *permi
 	}
 
 	return nil
+}
+
+// resolveHubClusterName finds the ManagedCluster that represents the hub itself by looking
+// for the self-managed label. Falls back to hubClusterName ("local-cluster") with a warning
+// when no self-managed cluster is found — preserving correct behaviour on standard MCE
+// deployments while warning clearly on non-standard ones.
+func (p *discoverablePermissionProcessor) resolveHubClusterName() string {
+	clusters, err := p.managedClusterLister.List(labels.Everything())
+	if err != nil {
+		klog.Warningf("Failed to list ManagedClusters to resolve hub cluster name, using default %q: %v",
+			hubClusterName, err)
+		return hubClusterName
+	}
+	for _, c := range clusters {
+		if localcluster.IsClusterSelfManaged(c) {
+			return c.Name
+		}
+	}
+	klog.Warningf("No self-managed ManagedCluster found; using default hub cluster name %q. "+
+		"Direct RoleBinding UserPermissions may be incorrect if the hub cluster has been renamed.",
+		hubClusterName)
+	return hubClusterName
 }
 
 // isOwnedByAppliedManifestWork returns true if the RoleBinding was created by the work agent
