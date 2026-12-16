@@ -68,6 +68,14 @@ func TestCapacityReconcile(t *testing.T) {
 		},
 
 		{
+			name:            "Do not count ocp nodes with both worker and infra labels",
+			existingCluster: newCluster(ManagedClusterName, map[clusterv1.ResourceName]int64{"cpu": 1}),
+			existinClusterInfo: withNode(
+				newClusterInfo(ManagedClusterName, true, map[string]string{"node1": LabelNodeRoleWorker}, 2),
+				"node2", map[string]string{LabelNodeRoleWorker: "", LabelNodeRoleInfra: ""}, 16),
+			expectedCapacity: newCapacity(map[clusterv1.ResourceName]int64{"cpu": 1, "socket_worker": 2, "core_worker": 2}),
+		},
+		{
 			name:            "Update non-ocp Capacity",
 			existingCluster: newCluster(ManagedClusterName, map[clusterv1.ResourceName]int64{"cpu": 8}),
 			existinClusterInfo: newClusterInfo(ManagedClusterName, false,
@@ -146,6 +154,18 @@ func newClusterInfo(name string, isOCP bool, nodes map[string]string, val int64)
 	return info
 }
 
+func withNode(info *clusterv1beta1.ManagedClusterInfo, name string, labels map[string]string, val int64) *clusterv1beta1.ManagedClusterInfo {
+	info.Status.NodeList = append(info.Status.NodeList, clusterv1beta1.NodeStatus{
+		Name:   name,
+		Labels: labels,
+		Capacity: clusterv1beta1.ResourceList{
+			"cpu":    *resource.NewQuantity(val, resource.DecimalSI),
+			"socket": *resource.NewQuantity(val, resource.DecimalSI),
+		},
+	})
+	return info
+}
+
 func newCapacity(resources map[clusterv1.ResourceName]int64) clusterv1.ResourceList {
 	r := clusterv1.ResourceList{}
 
@@ -191,6 +211,70 @@ func Test_IsWorker(t *testing.T) {
 			node: clusterv1beta1.NodeStatus{
 				Name:   "",
 				Labels: map[string]string{LabelNodeRoleInfra: ""},
+			},
+			expected: false,
+		},
+		{
+			name: "empty labels",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{},
+			},
+			expected: true,
+		},
+		{
+			name: "control plane node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleControlPlane: ""},
+			},
+			expected: false,
+		},
+		{
+			name: "old control plane node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleOldControlPlane: ""},
+			},
+			expected: false,
+		},
+		{
+			name: "worker node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleWorker: ""},
+			},
+			expected: true,
+		},
+		{
+			name: "compact cluster node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleControlPlane: "", LabelNodeRoleWorker: ""},
+			},
+			expected: true,
+		},
+		{
+			name: "worker and infra node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleWorker: "", LabelNodeRoleInfra: ""},
+			},
+			expected: false,
+		},
+		{
+			name: "control plane and infra node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleControlPlane: "", LabelNodeRoleInfra: ""},
+			},
+			expected: false,
+		},
+		{
+			name: "control plane, worker and infra node",
+			node: clusterv1beta1.NodeStatus{
+				Name:   "",
+				Labels: map[string]string{LabelNodeRoleControlPlane: "", LabelNodeRoleWorker: "", LabelNodeRoleInfra: ""},
 			},
 			expected: false,
 		},

@@ -99,22 +99,27 @@ func (r *CapacityReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	return ctrl.Result{}, r.client.Status().Update(ctx, cluster)
 }
 
-// for OCP,the master and infra nodes are not included in the subscription cost calculation.
-// the worker nodes are include the nodes with worker label or without controlPlane or infra label.
+// isWorker reports whether an OCP node counts toward the worker capacity used for
+// subscription cost. Control plane and infra nodes are not counted. The labels are
+// checked in this order:
+//   - a node with the infra label is not a worker, even if it also has the worker label;
+//   - a node with the worker label is a worker, even if it is also a control plane node (SNO, compact clusters);
+//   - a node with a control plane label is not a worker;
+//   - any other node is a worker.
 func isWorker(node clusterinfov1beta1.NodeStatus) bool {
-	if node.Labels == nil {
+	switch {
+	case hasLabel(node, LabelNodeRoleInfra):
+		return false
+	case hasLabel(node, LabelNodeRoleWorker):
+		return true
+	case hasLabel(node, LabelNodeRoleControlPlane), hasLabel(node, LabelNodeRoleOldControlPlane):
+		return false
+	default:
 		return true
 	}
+}
 
-	isControlPlane := false
-	for key := range node.Labels {
-		switch key {
-		case LabelNodeRoleWorker:
-			return true
-		case LabelNodeRoleOldControlPlane, LabelNodeRoleControlPlane, LabelNodeRoleInfra:
-			isControlPlane = true
-		}
-	}
-
-	return !isControlPlane
+func hasLabel(node clusterinfov1beta1.NodeStatus, key string) bool {
+	_, ok := node.Labels[key]
+	return ok
 }
