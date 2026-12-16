@@ -127,6 +127,46 @@ var _ = ginkgo.Describe("Testing installation of work-manager add-on", func() {
 					return nil
 				}, eventuallyTimeout, eventuallyInterval).ShouldNot(gomega.HaveOccurred())
 			})
+
+			ginkgo.It("should update the hosting annotation of the add-on when the hosting cluster changes", func() {
+				newHostingClusterName := fmt.Sprintf("hosting-%s", rand.String(5))
+
+				ginkgo.By("waiting for the add-on to be created with the initial hosting cluster")
+				gomega.Eventually(func() error {
+					addon, err := addonClient.AddonV1alpha1().ManagedClusterAddOns(clusterName).Get(context.Background(), addonName, metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					if v := addon.Annotations[addonapiv1alpha1.HostingClusterNameAnnotationKey]; v != hostingClusterName {
+						return fmt.Errorf("expect hosting annotation %q, got %q", hostingClusterName, v)
+					}
+					return nil
+				}, eventuallyTimeout, eventuallyInterval).ShouldNot(gomega.HaveOccurred())
+
+				ginkgo.By("changing the hosting cluster of the managed cluster")
+				gomega.Eventually(func() error {
+					cluster, err := clusterClient.ClusterV1().ManagedClusters().Get(context.Background(), clusterName, metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					cluster = cluster.DeepCopy()
+					cluster.Annotations[apiconstants.AnnotationKlusterletHostingClusterName] = newHostingClusterName
+					_, err = clusterClient.ClusterV1().ManagedClusters().Update(context.Background(), cluster, metav1.UpdateOptions{})
+					return err
+				}, eventuallyTimeout, eventuallyInterval).ShouldNot(gomega.HaveOccurred())
+
+				ginkgo.By("checking the hosting annotation of the add-on is updated")
+				gomega.Eventually(func() error {
+					addon, err := addonClient.AddonV1alpha1().ManagedClusterAddOns(clusterName).Get(context.Background(), addonName, metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					if v := addon.Annotations[addonapiv1alpha1.HostingClusterNameAnnotationKey]; v != newHostingClusterName {
+						return fmt.Errorf("expect hosting annotation %q, got %q", newHostingClusterName, v)
+					}
+					return nil
+				}, eventuallyTimeout, eventuallyInterval).ShouldNot(gomega.HaveOccurred())
+			})
 		})
 	})
 })
