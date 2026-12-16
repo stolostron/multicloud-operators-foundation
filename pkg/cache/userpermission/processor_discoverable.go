@@ -9,16 +9,21 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	rbacv1listers "k8s.io/client-go/listers/rbac/v1"
 	"k8s.io/klog/v2"
+	clusterv1listers "open-cluster-management.io/api/client/cluster/listers/cluster/v1"
 	clusterpermissionv1alpha1 "open-cluster-management.io/cluster-permission/api/v1alpha1"
 	cplisters "open-cluster-management.io/cluster-permission/client/listers/api/v1alpha1"
 
 	clusterviewv1alpha1 "github.com/stolostron/cluster-lifecycle-api/clusterview/v1alpha1"
+	"github.com/stolostron/cluster-lifecycle-api/helpers/localcluster"
 )
 
-// discoverablePermissionProcessor processes discoverable ClusterRoles and ClusterPermissions
+// discoverablePermissionProcessor processes discoverable ClusterRoles and ClusterPermissions,
+// and direct RoleBindings to discoverable ClusterRoles (hub functional permissions).
 type discoverablePermissionProcessor struct {
 	clusterRoleLister       rbacv1listers.ClusterRoleLister
 	clusterPermissionLister cplisters.ClusterPermissionLister
+	roleBindingLister       rbacv1listers.RoleBindingLister
+	managedClusterLister    clusterv1listers.ManagedClusterLister
 }
 
 // sync implements permissionProcessor for discoverablePermissionProcessor
@@ -35,6 +40,13 @@ func (p *discoverablePermissionProcessor) sync(store *permissionStore) error {
 
 	// Process all ClusterPermissions
 	if err := p.processAllClusterPermissions(store); err != nil {
+		return err
+	}
+
+	// Process direct RoleBindings to discoverable ClusterRoles on the hub.
+	// These represent hub functional permissions (policy authoring, app subscriptions, etc.)
+	// that are never routed through MCRA/ClusterPermission.
+	if err := p.processDirectRoleBindings(store); err != nil {
 		return err
 	}
 
@@ -181,6 +193,93 @@ func (p *discoverablePermissionProcessor) processRoleBinding(
 	store.addPermissionForSubjects(subjects, roleRefName, namespaceBinding)
 }
 
+// processDirectRoleBindings handles RoleBindings that were created directly on the hub
+// (not via MCRA → ClusterPermission → AppliedManifestWork). These represent hub functional
+// permissions such as policy authoring and app subscription management.
+//
+// Deduplication: ClusterPermission-sourced RoleBindings always carry an ownerReference
+// with Kind=AppliedManifestWork. Direct RoleBindings never do. We skip the former so
+// there is no overlap with processAllClusterPermissions.
+func (p *discoverablePermissionProcessor) processDirectRoleBindings(store *permissionStore) error {
+	allRoleBindings, err := p.roleBindingLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list RoleBindings: %w", err)
+	}
+
+	klog.V(4).Infof("Checking %d RoleBindings for direct discoverable bindings", len(allRoleBindings))
+
+	// Resolve the hub cluster name once per sync — avoids repeated lister scans.
+	hubName := p.resolveHubClusterName()
+
+	for _, rb := range allRoleBindings {
+		// Skip RoleBindings owned by AppliedManifestWork — those come via the
+		// ClusterPermission path and are already handled by processAllClusterPermissions.
+		if isOwnedByAppliedManifestWork(rb) {
+			continue
+		}
+
+		// Only process bindings to ClusterRoles (not Roles).
+		if rb.RoleRef.Kind != "ClusterRole" {
+			continue
+		}
+
+		roleRefName := rb.RoleRef.Name
+		if !store.hasDiscoverableRole(roleRefName) {
+			continue
+		}
+
+		if len(rb.Subjects) == 0 {
+			continue
+		}
+
+		binding := clusterviewv1alpha1.ClusterBinding{
+			Cluster:    hubName,
+			Scope:      clusterviewv1alpha1.BindingScopeNamespace,
+			Namespaces: []string{rb.Namespace},
+		}
+
+		klog.V(4).Infof("Adding direct RoleBinding %s/%s for discoverable role %s",
+			rb.Namespace, rb.Name, roleRefName)
+
+		store.addPermissionForSubjects(rb.Subjects, roleRefName, binding)
+	}
+
+	return nil
+}
+
+// resolveHubClusterName finds the ManagedCluster that represents the hub itself by looking
+// for the self-managed label. Falls back to hubClusterName ("local-cluster") with a warning
+// when no self-managed cluster is found — preserving correct behaviour on standard MCE
+// deployments while warning clearly on non-standard ones.
+func (p *discoverablePermissionProcessor) resolveHubClusterName() string {
+	clusters, err := p.managedClusterLister.List(labels.Everything())
+	if err != nil {
+		klog.Warningf("Failed to list ManagedClusters to resolve hub cluster name, using default %q: %v",
+			hubClusterName, err)
+		return hubClusterName
+	}
+	for _, c := range clusters {
+		if localcluster.IsClusterSelfManaged(c) {
+			return c.Name
+		}
+	}
+	klog.Warningf("No self-managed ManagedCluster found; using default hub cluster name %q. "+
+		"Direct RoleBinding UserPermissions may be incorrect if the hub cluster has been renamed.",
+		hubClusterName)
+	return hubClusterName
+}
+
+// isOwnedByAppliedManifestWork returns true if the RoleBinding was created by the work agent
+// as part of the MCRA → ClusterPermission → ManifestWork chain.
+func isOwnedByAppliedManifestWork(rb *rbacv1.RoleBinding) bool {
+	for _, ref := range rb.OwnerReferences {
+		if ref.Kind == "AppliedManifestWork" {
+			return true
+		}
+	}
+	return false
+}
+
 // getResourceVersionHash implements permissionProcessor for discoverablePermissionProcessor
 // Computes a hash of resources relevant to discoverable permissions:
 // - Discoverable ClusterRoles
@@ -196,6 +295,17 @@ func (p *discoverablePermissionProcessor) getResourceVersionHash() (string, erro
 
 	// 2. ClusterPermissions
 	if err := p.addClusterPermissionVersions(&versions); err != nil {
+		return "", err
+	}
+
+	// 3. Direct RoleBindings to discoverable ClusterRoles on the hub
+	if err := p.addDirectRoleBindingVersions(&versions); err != nil {
+		return "", err
+	}
+
+	// 4. Self-managed ManagedCluster (hub identity) — a label change that renames the hub
+	// or removes self-management must trigger a rebuild so ClusterBinding.Cluster is updated.
+	if err := p.addHubClusterVersion(&versions); err != nil {
 		return "", err
 	}
 
@@ -222,6 +332,40 @@ func (p *discoverablePermissionProcessor) addDiscoverableClusterRoleVersions(ver
 			*versions = append(*versions, fmt.Sprintf(ClusterRoleVersionFormat, cr.Name, cr.ResourceVersion))
 		}
 	}
+	return nil
+}
+
+// addDirectRoleBindingVersions adds versions for direct RoleBindings to discoverable ClusterRoles.
+// Only includes RoleBindings not owned by AppliedManifestWork and whose ClusterRole carries
+// the discoverable label — mirrors the filter in processDirectRoleBindings so that unrelated
+// RoleBindings (admin, edit, view, operator roles, etc.) do not trigger unnecessary cache rebuilds.
+func (p *discoverablePermissionProcessor) addDirectRoleBindingVersions(versions *[]string) error {
+	allRoleBindings, err := p.roleBindingLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list RoleBindings: %w", err)
+	}
+	for _, rb := range allRoleBindings {
+		if isOwnedByAppliedManifestWork(rb) {
+			continue
+		}
+		if rb.RoleRef.Kind != "ClusterRole" {
+			continue
+		}
+		cr, err := p.clusterRoleLister.Get(rb.RoleRef.Name)
+		if err != nil || cr.Labels[clusterviewv1alpha1.DiscoverableClusterRoleLabel] != "true" {
+			continue
+		}
+		*versions = append(*versions, fmt.Sprintf(RoleBindingFormat, rb.Namespace, rb.Name, rb.ResourceVersion))
+	}
+	return nil
+}
+
+// addHubClusterVersion adds the resolved hub cluster name to the hash.
+// Only the name feeds into ClusterBinding.Cluster, so we hash only that value —
+// not the ManagedCluster resourceVersion, which bumps on status, annotations, and
+// capacity updates that have no effect on the computed bindings.
+func (p *discoverablePermissionProcessor) addHubClusterVersion(versions *[]string) error {
+	*versions = append(*versions, fmt.Sprintf("hub:%s", p.resolveHubClusterName()))
 	return nil
 }
 

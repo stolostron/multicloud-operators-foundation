@@ -14,6 +14,10 @@ const (
 	RoleFormat               = "r:%s:%s"
 	RoleBindingFormat        = "rb:%s/%s:%s"
 
+	// hubClusterName is the conventional ManagedCluster name for the hub itself in ACM/MCE.
+	// Direct RoleBindings on the hub are surfaced in UserPermissions under this cluster name.
+	hubClusterName = "local-cluster"
+
 	// API group constants
 	ActionAPIGroup = "action.open-cluster-management.io"
 	ViewAPIGroup   = "view.open-cluster-management.io"
